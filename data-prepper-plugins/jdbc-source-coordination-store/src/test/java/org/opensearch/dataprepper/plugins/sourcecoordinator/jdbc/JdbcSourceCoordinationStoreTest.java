@@ -49,6 +49,7 @@ import static org.mockito.Mockito.atLeast;
 import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -769,5 +770,54 @@ class JdbcSourceCoordinationStoreTest {
         lenient().when(rs.getLong("closed_count")).thenReturn(0L);
         lenient().when(rs.getString("partition_priority")).thenReturn(Instant.now().toString());
         lenient().when(rs.getLong("version")).thenReturn(0L);
+    }
+
+    private void createInitializedStoreWithoutRetryDelay() {
+        store = new JdbcSourceCoordinationStore(settings) {
+            @Override
+            HikariDataSource createDataSource(final HikariConfig hikariConfig) {
+                return mockDataSource;
+            }
+
+            @Override
+            void sleepBeforeRetry(final int attempt) {
+            }
+        };
+        store.initializeStore();
+    }
+
+    @Test
+    void initializeStore_retries_when_concurrent_table_creation_loses_race() throws Exception {
+        settings = buildSettings(Map.of("skip_table_creation", false));
+
+        final PreparedStatement racingCreateTableStmt = mock(PreparedStatement.class);
+        when(racingCreateTableStmt.execute()).thenThrow(new SQLException("duplicate key value", "23505"));
+        final PreparedStatement createTableStmt = mock(PreparedStatement.class);
+        final PreparedStatement createIndexStmt = mock(PreparedStatement.class);
+        when(createIndexStmt.execute()).thenThrow(new SQLException("already exists", "42P07"));
+
+        when(connection.prepareStatement(anyString()))
+                .thenReturn(racingCreateTableStmt)
+                .thenReturn(createTableStmt)
+                .thenReturn(createIndexStmt);
+
+        createInitializedStoreWithoutRetryDelay();
+
+        verify(createTableStmt).execute();
+        verify(createIndexStmt).execute();
+    }
+
+    @Test
+    void initializeStore_gives_up_after_max_table_creation_attempts() throws Exception {
+        settings = buildSettings(Map.of("skip_table_creation", false));
+
+        final PreparedStatement failingStmt = mock(PreparedStatement.class);
+        when(failingStmt.execute()).thenThrow(new SQLException("permission denied", "42501"));
+        when(connection.prepareStatement(anyString())).thenReturn(failingStmt);
+
+        final RuntimeException exception = assertThrows(RuntimeException.class, this::createInitializedStoreWithoutRetryDelay);
+
+        assertThat(exception.getMessage(), equalTo("Failed to create coordination store table"));
+        verify(failingStmt, times(JdbcSourceCoordinationStore.CREATE_TABLE_MAX_ATTEMPTS)).execute();
     }
 }

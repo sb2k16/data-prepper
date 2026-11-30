@@ -53,6 +53,8 @@ public class JdbcSourceCoordinationStore implements SourceCoordinationStore, Aut
     private static final String DUPLICATE_RELATION_SQLSTATE = "42P07";
     private static final int MYSQL_DUPLICATE_KEY_NAME_ERROR = 1061;
     private static final Duration TTL_CLEANUP_INTERVAL = Duration.ofHours(1);
+    static final int CREATE_TABLE_MAX_ATTEMPTS = 3;
+    private static final Duration CREATE_TABLE_RETRY_DELAY = Duration.ofMillis(250);
 
     private final JdbcStoreSettings settings;
     private final AtomicBoolean initialized = new AtomicBoolean(false);
@@ -103,7 +105,35 @@ public class JdbcSourceCoordinationStore implements SourceCoordinationStore, Aut
         return new HikariDataSource(hikariConfig);
     }
 
+    // Replicas that start together race on CREATE TABLE IF NOT EXISTS: PostgreSQL can fail the loser
+    // with a unique violation on its catalog instead of treating the table as existing. A retry then
+    // sees the winner's table (and index) and succeeds.
     private void createTable() {
+        for (int attempt = 1; ; attempt++) {
+            try {
+                createTableOnce();
+                return;
+            } catch (final RuntimeException e) {
+                if (attempt >= CREATE_TABLE_MAX_ATTEMPTS) {
+                    throw e;
+                }
+                LOG.warn("Creating coordination store table failed on attempt {} of {}, retrying: {}",
+                        attempt, CREATE_TABLE_MAX_ATTEMPTS, e.getCause() != null ? e.getCause().getMessage() : e.getMessage());
+                sleepBeforeRetry(attempt);
+            }
+        }
+    }
+
+    void sleepBeforeRetry(final int attempt) {
+        try {
+            Thread.sleep(CREATE_TABLE_RETRY_DELAY.toMillis() * attempt);
+        } catch (final InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new RuntimeException("Interrupted while creating coordination store table", e);
+        }
+    }
+
+    private void createTableOnce() {
         final String tableName = settings.getTableName();
         final String createTableSql = String.format(readSqlResource("create-table.sql"), tableName);
         final String createIndexSql = String.format(readSqlResource("create-index.sql"), tableName);

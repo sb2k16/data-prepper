@@ -22,10 +22,15 @@ import java.sql.DriverManager;
 import java.sql.Statement;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 
 import static org.awaitility.Awaitility.await;
@@ -263,5 +268,38 @@ class JdbcSourceCoordinationStoreIT {
         final SourcePartitionStoreItem updated = store.getSourcePartitionItem(globalSourceId, "table-state").get();
         assertThat(updated.getSourcePartitionStatus(), is(nullValue()));
         assertThat(updated.getPartitionProgressState(), equalTo("{\"exportArn\":\"arn:test\",\"loaded\":5}"));
+    }
+
+    @Test
+    void initializeStore_concurrent_replicas_on_fresh_database_all_succeed() throws Exception {
+        try (Connection conn = DriverManager.getConnection(JDBC_URL, JDBC_USER, JDBC_PASS);
+             Statement stmt = conn.createStatement()) {
+            stmt.execute("DROP TABLE IF EXISTS source_coordination");
+        }
+        final int replicas = 8;
+        final ExecutorService executor = Executors.newFixedThreadPool(replicas);
+        final CountDownLatch start = new CountDownLatch(1);
+        final List<JdbcSourceCoordinationStore> stores = new ArrayList<>();
+        final List<Future<?>> results = new ArrayList<>();
+        try {
+            for (int i = 0; i < replicas; i++) {
+                final JdbcSourceCoordinationStore replica = new JdbcSourceCoordinationStore(buildSettings(Map.of()));
+                stores.add(replica);
+                results.add(executor.submit(() -> {
+                    start.await();
+                    replica.initializeStore();
+                    return null;
+                }));
+            }
+            start.countDown();
+            for (final Future<?> result : results) {
+                result.get(30, TimeUnit.SECONDS);
+            }
+            assertThat(stores.get(replicas - 1).tryCreatePartitionItem(
+                    SOURCE_ID, "after-race", SourcePartitionStatus.UNASSIGNED, 0L, null, false), is(true));
+        } finally {
+            executor.shutdownNow();
+            stores.forEach(JdbcSourceCoordinationStore::close);
+        }
     }
 }
